@@ -18,6 +18,7 @@ struct GlobalCBInfo
    int32_t view_to_clip_start_index = -1;     // start index of the clip to view matrix in the global cbuffer
    int32_t view_size_and_inv_size_index = -1; // index of the view size and inverse size vector in the global cbuffer
    int32_t clip_to_prev_clip_start_index = -1;
+   bool velocity_gamma_encoded = false;       // whether the velocity texture stores the square root of the velocity
 };
 
 struct TAAShaderInfo
@@ -31,6 +32,7 @@ struct TAAShaderInfo
    int32_t velocity_texture_register = -1;
    bool found_all = false;
    bool has_multiple_render_targets = false;
+   bool velocity_gamma_encoded = false; // UE5 stores the square root of the velocity (VELOCITY_ENCODE_GAMMA)
 };
 
 struct SSAOShaderInfo
@@ -308,6 +310,60 @@ static bool IsUE4SSAOCandidate(const std::byte* code, size_t size, SSAOShaderInf
    return false;
 }
 
+// UE5 follows the usual velocity decoding with "V.xy = (V.xy * abs(V.xy)) * 0.5", as velocities are gamma encoded:
+// mad r4.xy, r4.yxyy, l(4.008016, 4.008016, 0.000000, 0.000000), l(-2.003978, -2.003978, 0.000000, 0.000000)
+// mul r4.xy, |r4.xyxx|, r4.xyxx
+// mul r4.xy, r4.xyxx, l(0.500000, 0.500000, 0.000000, 0.000000)
+static bool IsVelocityGammaEncoded(const std::byte* code, size_t size)
+{
+   constexpr size_t max_instructions_distance = 8;
+   constexpr uint32_t abs_operand_modifier = 0x00000081; // Extended operand token (D3D10_SB_EXTENDED_OPERAND_MODIFIER with D3D10_SB_OPERAND_MODIFIER_ABS)
+
+   const uint32_t* code_u32 = reinterpret_cast<const uint32_t*>(code);
+   const size_t size_u32 = size / sizeof(uint32_t);
+   word_t decode_scale;
+   decode_scale.f = 4.00801611f;
+
+   size_t instructions_left = 0;
+   for (size_t offset = 0; offset < size_u32;)
+   {
+      const uint32_t token = code_u32[offset];
+      const uint32_t opcode = DECODE_D3D10_SB_OPCODE_TYPE(token);
+      uint32_t len = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
+      if (opcode == D3D10_SB_OPCODE_CUSTOMDATA && offset + 1 < size_u32)
+         len = code_u32[offset + 1];
+      len = len == 0 ? 1 : len;
+      if (len > size_u32 - offset)
+         break;
+
+      if (instructions_left > 0)
+      {
+         instructions_left--;
+         if (opcode == D3D10_SB_OPCODE_MUL)
+         {
+            for (uint32_t i = 2; i < len; ++i)
+            {
+               if (code_u32[offset + i] == abs_operand_modifier && (code_u32[offset + i - 1] & 0x80000000u) != 0)
+                  return true;
+            }
+         }
+      }
+      if (opcode == D3D10_SB_OPCODE_MUL || opcode == D3D10_SB_OPCODE_MAD)
+      {
+         for (uint32_t i = 1; i < len; ++i)
+         {
+            if (code_u32[offset + i] == decode_scale.u)
+            {
+               instructions_left = max_instructions_distance;
+               break;
+            }
+         }
+      }
+      offset += len;
+   }
+   return false;
+}
+
 static bool IsUE4TAACandidate(const std::byte* code, size_t size, uint64_t shader_hash, TAAShaderInfo& taa_shader_info)
 {
    // detects if the shader is a UE4 TAA Pixel Shader
@@ -492,7 +548,8 @@ static bool IsUE4TAACandidate(const std::byte* code, size_t size, uint64_t shade
       reshade::log::message(reshade::log::level::info, std::format("UE4 TAA Shader detection for shader {:#08X} failed with confidence: {:.2f}%", shader_hash, confidence).c_str());
       return false;
    }
-   reshade::log::message(reshade::log::level::info, std::format("UE4 TAA Shader detection for shader {:#08X} successed with confidence: {:.2f}%", shader_hash, confidence).c_str());
+   taa_shader_info.velocity_gamma_encoded = IsVelocityGammaEncoded(code, size);
+   reshade::log::message(reshade::log::level::info, std::format("UE4 TAA Shader detection for shader {:#08X} successed with confidence: {:.2f}% (gamma encoded velocity: {})", shader_hash, confidence, taa_shader_info.velocity_gamma_encoded).c_str());
    return true;
 }
 

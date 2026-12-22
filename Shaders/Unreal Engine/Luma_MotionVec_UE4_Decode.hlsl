@@ -52,7 +52,10 @@ void main(float4 pos: SV_Position0, out float2 OutMotionVectorTex: SV_Target0)
     uint4 viewportRect = uint4((uint2)LumaData.GameData.ViewportRect.xy, (uint2)(LumaData.GameData.ViewportRect.xy +
                                                                                  LumaData.GameData.RenderResolution.xy));
     float4 renderRes = LumaData.GameData.RenderResolution;
-    float4 viewExtent = LumaData.GameData.RenderResolution;
+    // The textures can be bigger than the view (they are pooled, and padded to a multiple of 4)
+    float2 textureSize;
+    SceneDepthTex.GetDimensions(textureSize.x, textureSize.y);
+    float2 textureInvSize = 1.0 / textureSize;
 
     float2 jitter =
       LumaData.GameData.JitterOffset.xy * LumaData.GameData.RenderResolution.xy * float2(0.5, -0.5);
@@ -73,14 +76,14 @@ void main(float4 pos: SV_Position0, out float2 OutMotionVectorTex: SV_Target0)
 
    float2 offset = float2(0.0, 0.0);
 
-   float2 nearestSampleUV = (coords + 0.5f) * renderRes.zw; //extent
+   float2 nearestSampleUV;
    float2 uv = (float2(globalThreadId) + 0.5f) * renderRes.zw;
 
    float2 centerPixel = uv * renderRes.xy + jitter;
 
    float2 nearestPixel = floor(centerPixel) + 0.5;
 
-   nearestSampleUV = viewExtent.zw * (viewportRect.xy + nearestPixel);
+   nearestSampleUV = textureInvSize * (viewportRect.xy + nearestPixel);
 
    float3 nearestPos; 
    nearestPos.xy = ViewUVToNDC(uv);
@@ -113,7 +116,7 @@ void main(float4 pos: SV_Position0, out float2 OutMotionVectorTex: SV_Target0)
       float maxCrossDepth = max(maxCrossXY, maxCrossZW);
       if (maxCrossDepth > nearestPos.z)
       {
-         offset = depthoffset * renderRes.zw; //extent
+         offset = depthoffset * textureInvSize;
          nearestPos.z = maxCrossDepth;
       }
    }
@@ -134,6 +137,10 @@ void main(float4 pos: SV_Position0, out float2 OutMotionVectorTex: SV_Target0)
    if (hasDynamicMotion)
    {
       motionDelta = DecodeMotionVector(motionSample.xy).xy;
+      if (LumaData.GameData.VelocityGammaEncoded) // UE5
+      {
+         motionDelta = motionDelta * abs(motionDelta) * 0.5;
+      }
    }
    screenSpaceDelta = motionDelta * renderRes.xy;
 

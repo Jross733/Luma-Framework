@@ -23,6 +23,7 @@ namespace CB
         float4 ViewportRect;
 		float2 JitterOffset;
 		int ClipToPrevClipIndex;
+		int VelocityGammaEncoded;
 	};
 }
 

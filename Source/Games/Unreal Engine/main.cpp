@@ -253,7 +253,13 @@ namespace
       return true;
    }
 
-   static inline bool IsViewSizeInvSize(const float4& v, float aspect_ratio, float eps = 1e-3f)
+   // Render sizes are rounded to whole pixels (and textures padded to a multiple of 4), so below 100% screen percentage the aspect ratio isn't exact.
+   static inline bool MatchesAspectRatio(float width, float height, float aspect_ratio, float max_pixels_error)
+   {
+      return std::fabs(width - height * aspect_ratio) <= max_pixels_error * (1.0f + aspect_ratio);
+   }
+
+   static inline bool IsViewSizeInvSize(const float4& v, float aspect_ratio)
    {
       if (v.x > 32.0f && v.y > 32.0f &&
           v.z > 0.f && v.w > 0.f)
@@ -263,7 +269,7 @@ namespace
          if (std::fabs(v.z - inv_w) < FLT_EPSILON &&
              std::fabs(v.w - inv_h) < FLT_EPSILON)
          {
-            if (std::fabs((v.x / v.y) - aspect_ratio) < eps)
+            if (MatchesAspectRatio(v.x, v.y, aspect_ratio, 1.0f))
             {
                return true;
             }
@@ -1504,12 +1510,8 @@ public:
          }
       }
 
-      // TAA Detection (only if we haven't found TAA yet)
-      {
-         const std::shared_lock lock(s_mutex_shader_registration);
-         if (!shader_hashes_TAA.Empty())
-            return nullptr;
-      }
+      // TAA Detection
+      // Keep looking after the first one was found, as UE uses different TAA permutations depending on the screen percentage, and they can be created at any time
 
       TAAShaderInfo taa_shader_info = {};
       bool is_taa_candidate = IsUE4TAACandidate(code, size, shader_hash, taa_shader_info) && FindShaderInfo(code, size, taa_shader_info);
@@ -1517,8 +1519,6 @@ public:
       {
          reshade::log::message(reshade::log::level::info, std::format("UE4: Detected UE4 TAA shader Candidate. Hash: 0x{:08X}", shader_hash).c_str());
          const std::unique_lock lock(s_mutex_shader_registration);
-         if (!shader_hashes_TAA.Empty())
-            return nullptr;
          if (type == reshade::api::pipeline_subobject_type::pixel_shader)
             shader_hashes_TAA_Candidates.pixel_shaders.emplace(static_cast<unsigned long>(shader_hash));
          else if (type == reshade::api::pipeline_subobject_type::compute_shader)
@@ -2265,12 +2265,12 @@ public:
             D3D11_TEXTURE2D_DESC desc;
             texture2d->GetDesc(&desc);
             // check format
-            float output_aspect_ratio = static_cast<float>(desc.Width) / static_cast<float>(desc.Height);
-            float swapchain_aspect_ratio = device_data.render_resolution.x / device_data.render_resolution.y;
+            const float swapchain_aspect_ratio = device_data.output_resolution.x / device_data.output_resolution.y;
 
-            if (std::fabs(output_aspect_ratio - swapchain_aspect_ratio) > FLT_EPSILON)
+            if (!MatchesAspectRatio(static_cast<float>(desc.Width), static_cast<float>(desc.Height), swapchain_aspect_ratio, 4.0f))
                continue;
-            if (desc.Width < device_data.render_resolution.x || desc.Height < device_data.render_resolution.y)
+            // The render resolution is only known after TAA was detected (it starts as the output resolution), so accept anything down to the lowest upscaling ratio (3x)
+            if (desc.Width < std::floor((std::min)(device_data.render_resolution.x, device_data.output_resolution.x / 3.0f)) || desc.Height < std::floor((std::min)(device_data.render_resolution.y, device_data.output_resolution.y / 3.0f)))
                continue;
 
             switch (desc.Format)
@@ -2366,6 +2366,8 @@ public:
       if (is_taa && device_data.sr_type != SR::Type::None && !device_data.sr_suppressed)
       {
          device_data.taa_detected = true;
+         global_cb_info.clip_to_prev_clip_start_index = taa_shader_info.clip_to_prev_clip_start_index; // Use the one of the shader that is actually drawing, not of the last candidate found
+         global_cb_info.velocity_gamma_encoded = taa_shader_info.velocity_gamma_encoded;
          if (is_compute_shader ? !device_data.native_compute_shaders[CompileTimeStringHash("Decode MVs CS")]
                                : !device_data.native_pixel_shaders[CompileTimeStringHash("Decode MVs PS")])
          {
@@ -2431,10 +2433,9 @@ public:
 
             if (taa_output_texture_desc.Width != device_data.render_resolution.x || taa_output_texture_desc.Height != device_data.render_resolution.y)
             {
-               float output_aspect_ratio = static_cast<float>(taa_output_texture_desc.Width) / static_cast<float>(taa_output_texture_desc.Height);
-               float swapchain_aspect_ratio = device_data.render_resolution.x / device_data.render_resolution.y;
+               const float swapchain_aspect_ratio = device_data.output_resolution.x / device_data.output_resolution.y;
 
-               if (std::fabs(output_aspect_ratio - swapchain_aspect_ratio) > FLT_EPSILON)
+               if (!MatchesAspectRatio(static_cast<float>(taa_output_texture_desc.Width), static_cast<float>(taa_output_texture_desc.Height), swapchain_aspect_ratio, 4.0f))
                {
                   device_data.force_reset_sr = true;
                   return DrawOrDispatchOverrideType::None;
@@ -2844,6 +2845,7 @@ public:
       {
          const std::shared_lock lock(s_mutex_shader_registration);
          data.GameData.ClipToPrevClipIndex = global_cb_info.clip_to_prev_clip_start_index;
+         data.GameData.VelocityGammaEncoded = global_cb_info.velocity_gamma_encoded ? 1 : 0;
       }
    }
 
@@ -3262,7 +3264,7 @@ public:
          float4 vsize_and_inv_size = float_data[global_cb_info.view_size_and_inv_size_index];
          Matrix44F matrix_a;
          std::memcpy(&matrix_a, &float_data[global_cb_info.view_to_clip_start_index], sizeof(Matrix44F));
-         bool is_global_cb = IsViewSizeInvSize(vsize_and_inv_size, device_data.render_resolution.x / device_data.render_resolution.y) && MatrixLikeProjection(matrix_a) && ProjectionHasJitter(matrix_a, {vsize_and_inv_size.z, vsize_and_inv_size.w});
+         bool is_global_cb = IsViewSizeInvSize(vsize_and_inv_size, device_data.output_resolution.x / device_data.output_resolution.y) && MatrixLikeProjection(matrix_a) && ProjectionHasJitter(matrix_a, {vsize_and_inv_size.z, vsize_and_inv_size.w});
          if (is_global_cb)
          {
             game_device_data.jitter.x = matrix_a.m20;
@@ -3272,6 +3274,7 @@ public:
             game_device_data.fov_y = ComputeFovY(matrix_a);
             device_data.render_resolution.x = vsize_and_inv_size.x;
             device_data.render_resolution.y = vsize_and_inv_size.y;
+            game_device_data.render_resolution = vsize_and_inv_size; // SR and the motion vectors decoding need the actual render size
             game_device_data.found_per_view_globals = true;
          }
       }
@@ -3283,7 +3286,7 @@ public:
          for (size_t i = 0; i + 1 < size_float; ++i)
          {
             const float4 vsize_and_inv_size = float_data[i];
-            bool is_vsize_inv_size = IsViewSizeInvSize(vsize_and_inv_size, device_data.render_resolution.x / device_data.render_resolution.y);
+            bool is_vsize_inv_size = IsViewSizeInvSize(vsize_and_inv_size, device_data.output_resolution.x / device_data.output_resolution.y);
             if (is_vsize_inv_size)
             {
                global_cb_info.view_size_and_inv_size_index = static_cast<int>(i);
@@ -3318,6 +3321,7 @@ public:
                global_cb_info.view_to_clip_start_index = static_cast<int>(i);
                device_data.render_resolution.x = vsize_and_inv_size.x;
                device_data.render_resolution.y = vsize_and_inv_size.y;
+               game_device_data.render_resolution = vsize_and_inv_size;
                game_device_data.found_per_view_globals = true;
                break;
             }
