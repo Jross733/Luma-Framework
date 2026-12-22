@@ -2442,10 +2442,16 @@ public:
                }
             }
 
+            // The main TAA pass never outputs less than the render resolution, so this is a secondary one (e.g. of a half resolution effect), leave it to the game
+            if (taa_output_texture_desc.Width < UINT(game_device_data.render_resolution.x) || taa_output_texture_desc.Height < UINT(game_device_data.render_resolution.y))
+            {
+               return DrawOrDispatchOverrideType::None;
+            }
+
             D3D11_VIEWPORT viewport;
             uint32_t num_viewports = 1;
             native_device_context->RSGetViewports(&num_viewports, &viewport);
-            // game_device_data.viewport_rect         = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height};
+            // game_device_data.viewport_rect        = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height};
             // game_device_data.render_resolution     = {(float)taa_output_texture_desc.Width, (float)taa_output_texture_desc.Height, 1.0f / (float)taa_output_texture_desc.Width, 1.0f / (float)taa_output_texture_desc.Height};
             device_data.sr_render_resolution_scale = 1.0f; // DLAA only
 
